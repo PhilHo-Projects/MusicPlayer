@@ -8,6 +8,82 @@ use music_player::{
 };
 
 #[test]
+fn high_rate_aac_uses_the_decoded_rate_and_presentation_length() {
+    // FFmpeg AAC-LC, 2 s of digital silence, 96 kHz. The mp4a header says 48 kHz.
+    let track = decode_track_unanalyzed(Path::new("tests/fixtures/highrate-aac.m4a")).unwrap();
+    assert_eq!(track.sample_rate, 96_000);
+    assert_eq!(track.samples.len(), 192_000 * 2);
+    assert_eq!(track.duration, std::time::Duration::from_secs(2));
+}
+
+#[test]
+fn aac_edit_list_trims_priming_and_padding_once() {
+    // Two seconds of silence with a single impulse at 250 ms, encoded as AAC-LC.
+    let track = decode_track_unanalyzed(Path::new("tests/fixtures/transient-aac.m4a")).unwrap();
+    let peak = track
+        .samples
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+        .unwrap();
+    assert_eq!(peak.0, 11_025);
+    assert_eq!(track.samples.len(), 88_200);
+}
+
+#[test]
+fn aac_without_a_presentation_edit_keeps_all_decoded_samples() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("unedited.m4a");
+    let mut data = fs::read("tests/fixtures/transient-aac.m4a").unwrap();
+    let edit = data.windows(4).position(|tag| tag == b"edts").unwrap();
+    data[edit..edit + 4].copy_from_slice(b"free");
+    fs::write(&path, data).unwrap();
+    let decoded = decode_track_unanalyzed(&path).unwrap();
+    assert_eq!(decoded.samples.len(), 90_112);
+    assert!(decoded.warning.is_none());
+}
+
+#[test]
+fn truncated_pcm_keeps_valid_samples_with_an_incomplete_warning() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("short.wav");
+    write_ramp_wav(&path, 88_200);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(44 + 44_100 * 4)
+        .unwrap();
+    let decoded = decode_track_unanalyzed(&path).unwrap();
+    assert_eq!(decoded.samples.len(), 44_100 * 2);
+    assert!(decoded.warning.unwrap().contains("Incomplete"));
+}
+
+#[test]
+fn float_wav_is_sanitized_before_resampling_or_filtering() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("float.wav");
+    write_test_wav(&path);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[20..22].copy_from_slice(&3u16.to_le_bytes());
+    bytes[28..32].copy_from_slice(&(44_100u32 * 8).to_le_bytes());
+    bytes[32..34].copy_from_slice(&8u16.to_le_bytes());
+    bytes[34..36].copy_from_slice(&32u16.to_le_bytes());
+    for (dst, value) in bytes[44..].as_chunks_mut::<4>().0.iter_mut().zip([
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        0.25,
+    ]) {
+        dst.copy_from_slice(&value.to_le_bytes());
+    }
+    fs::write(&path, bytes).unwrap();
+    let track = decode_track_unanalyzed(&path).unwrap();
+    assert_eq!(track.samples, [0.0, 0.0, 0.0, 0.25]);
+    assert!(track.warning.is_some());
+}
+
+#[test]
 fn wav_decode_returns_samples_properties_and_waveform() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("untagged test.wav");

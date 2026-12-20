@@ -126,6 +126,22 @@ fn play_restarts_at_eof_and_preserves_mid_track_position() {
 }
 
 #[test]
+fn seek_beyond_end_restarts_even_if_f32_loses_one_frame() {
+    for (rate, frames) in [(44_100, 15_876_002), (48_000, 17_280_003)] {
+        let mut state = PlaybackState::default();
+        state.load(Arc::new(PlaybackBuffer::new(vec![0.0; frames], rate, 1)));
+        for target in [state.duration().as_secs_f32(), 10_000.0] {
+            state.play();
+            state.pause();
+            state.seek_seconds(target);
+            assert_eq!(state.cursor_frame(), frames);
+            state.play();
+            assert_eq!(state.cursor_frame(), 0);
+        }
+    }
+}
+
+#[test]
 fn eq_processor_bypasses_when_disabled() {
     let mut settings = EqSettings::default();
     settings.set_enabled(false);

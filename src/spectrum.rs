@@ -117,6 +117,13 @@ impl SpectrumAnalyzer {
         }
     }
 
+    pub(crate) fn reset(&mut self) {
+        self.bars.fill(0.0);
+        self.peaks.fill(0.0);
+        self.cap_hold.fill(0.0);
+        self.cap_vel.fill(0.0);
+    }
+
     pub fn bars(&self) -> &[f32] {
         &self.bars
     }

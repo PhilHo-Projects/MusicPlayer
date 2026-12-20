@@ -4,6 +4,7 @@ use std::{
     time::Duration,
 };
 
+pub use crate::queue::PlaybackTrack;
 use biquad::{Biquad, Coefficients, DirectForm1, Q_BUTTERWORTH_F32, ToHertz, Type};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use rubato::{
@@ -88,18 +89,29 @@ impl EqProcessor {
         }
     }
 
+    fn reset_history(&mut self) {
+        for filter in self.filters.iter_mut().flatten() {
+            filter.reset_state();
+        }
+    }
+
     pub fn process_frame(&mut self, frame: &mut [f32]) {
         if self.filters.is_empty() {
             return;
         }
-
-        for (channel, sample) in frame.iter_mut().take(self.channels).enumerate() {
-            if let Some(filters) = self.filters.get_mut(channel) {
-                let mut processed = *sample;
-                for filter in filters {
-                    processed = filter.run(processed);
+        for (sample, filters) in frame.iter_mut().zip(&mut self.filters) {
+            if !sample.is_finite() {
+                *sample = 0.0;
+            }
+            for filter in filters.iter_mut() {
+                *sample = filter.run(*sample);
+                if !sample.is_finite() {
+                    for filter in filters.iter_mut() {
+                        filter.reset_state();
+                    }
+                    *sample = 0.0;
+                    break;
                 }
-                *sample = processed;
             }
         }
     }
@@ -191,7 +203,8 @@ pub enum TransportState {
 
 #[derive(Clone, Debug)]
 pub struct PlaybackState {
-    track: Option<Arc<PlaybackBuffer>>,
+    track: Option<Arc<PlaybackTrack>>,
+    revision: u64,
     cursor_frame: usize,
     transport: TransportState,
     volume: f32,
@@ -201,6 +214,7 @@ impl Default for PlaybackState {
     fn default() -> Self {
         Self {
             track: None,
+            revision: 0,
             cursor_frame: 0,
             transport: TransportState::Stopped,
             volume: 1.0,
@@ -210,12 +224,18 @@ impl Default for PlaybackState {
 
 impl PlaybackState {
     pub fn load(&mut self, track: Arc<PlaybackBuffer>) {
+        self.load_track(PlaybackTrack::single(track));
+    }
+
+    pub(crate) fn load_track(&mut self, track: Arc<PlaybackTrack>) {
+        self.revision = self.revision.wrapping_add(1);
         self.track = Some(track);
         self.cursor_frame = 0;
         self.transport = TransportState::Stopped;
     }
 
-    pub(crate) fn replace_buffer(&mut self, buffer: Arc<PlaybackBuffer>) {
+    pub(crate) fn replace_buffer(&mut self, buffer: Arc<PlaybackTrack>) {
+        self.revision = self.revision.wrapping_add(1);
         if let Some(previous) = &self.track {
             let frames = buffer.frame_count();
             if self.cursor_frame >= previous.frame_count() {
@@ -231,18 +251,20 @@ impl PlaybackState {
 
     pub fn clear(&mut self) {
         self.track = None;
+        self.revision = self.revision.wrapping_add(1);
         self.cursor_frame = 0;
         self.transport = TransportState::Stopped;
     }
 
     pub fn play(&mut self) {
         let Some(track) = &self.track else { return };
-        let frames = track.frame_count();
-        if frames == 0 {
+        let chunks = track.read();
+        if chunks.ready == 0 {
             return;
         }
-        if self.cursor_frame >= frames {
+        if chunks.complete && self.cursor_frame >= chunks.ready {
             self.cursor_frame = 0;
+            self.revision = self.revision.wrapping_add(1);
         }
         self.transport = TransportState::Playing;
     }
@@ -262,23 +284,26 @@ impl PlaybackState {
 
     pub fn seek_seconds(&mut self, seconds: f32) {
         if let Some(track) = &self.track {
-            let clamped = clamp_seek_seconds(seconds, track.duration());
-            self.cursor_frame = (clamped * track.sample_rate as f32).round() as usize;
-            self.cursor_frame = self.cursor_frame.min(track.frame_count());
+            // The displayed f32 duration can round down by several samples.
+            let target = if seconds >= track.duration().as_secs_f32() {
+                usize::MAX
+            } else {
+                (f64::from(seconds) * f64::from(track.sample_rate)).round() as usize
+            };
+            self.set_cursor_frame(target);
         }
     }
 
     pub fn skip_seconds(&mut self, delta: f32) {
-        self.seek_seconds(self.position_seconds() + delta);
+        if let Some(track) = &self.track {
+            let frames = (f64::from(delta) * f64::from(track.sample_rate)).round() as isize;
+            self.set_cursor_frame(self.cursor_frame.saturating_add_signed(frames));
+        }
     }
 
     pub fn position_seconds(&self) -> f32 {
         self.track.as_ref().map_or(0.0, |track| {
-            if track.sample_rate == 0 {
-                0.0
-            } else {
-                self.cursor_frame as f32 / track.sample_rate as f32
-            }
+            (self.cursor_frame as f64 / f64::from(track.sample_rate.max(1))) as f32
         })
     }
 
@@ -312,7 +337,7 @@ impl PlaybackState {
         self.volume.clamp(0.0, 1.0)
     }
 
-    pub fn track(&self) -> Option<Arc<PlaybackBuffer>> {
+    pub fn track(&self) -> Option<Arc<PlaybackTrack>> {
         self.track.clone()
     }
 
@@ -321,12 +346,9 @@ impl PlaybackState {
     }
 
     pub fn set_cursor_frame(&mut self, cursor_frame: usize) {
-        let max_frame = self
-            .track
-            .as_ref()
-            .map(|track| track.frame_count())
-            .unwrap_or(0);
-        self.cursor_frame = cursor_frame.min(max_frame);
+        let ready = self.track.as_ref().map_or(0, |track| track.read().ready);
+        self.cursor_frame = cursor_frame.min(ready);
+        self.revision = self.revision.wrapping_add(1);
     }
 
     pub(crate) fn snapshot(&self) -> PlaybackSnapshot {
@@ -336,6 +358,11 @@ impl PlaybackState {
             duration: self.duration(),
             volume: self.volume(),
             has_track: self.track.is_some(),
+            revision: self.revision,
+            ready_fraction: self.track.as_ref().map_or(0.0, |track| {
+                let frames = track.frame_count();
+                (track.read().ready as f64 / frames.max(1) as f64).min(1.0) as f32
+            }),
         }
     }
 }
@@ -347,6 +374,8 @@ pub struct PlaybackSnapshot {
     pub duration: Duration,
     pub volume: f32,
     pub has_track: bool,
+    pub revision: u64,
+    pub ready_fraction: f32,
 }
 
 /// Peak/clip readings drained from the audio tap once per UI frame.
@@ -414,6 +443,7 @@ struct EngineShared {
     output_channels: usize,
     viz: VizTap,
     conversion_scratch: Vec<f32>,
+    rendered_revision: u64,
 }
 
 impl EngineShared {
@@ -426,52 +456,75 @@ impl EngineShared {
             output_channels,
             viz: VizTap::new(),
             conversion_scratch: Vec::new(),
+            rendered_revision: 0,
+        }
+    }
+
+    fn reset_if_moved(&mut self) {
+        if self.playback.revision != self.rendered_revision {
+            self.eq_processor.reset_history();
+            self.viz.ring.fill(0.0);
+            self.viz.peak = 0.0;
+            self.viz.clipped = false;
+            self.rendered_revision = self.playback.revision;
         }
     }
 
     fn write_output(&mut self, output: &mut [f32]) {
+        self.reset_if_moved();
         let Some(track) = self.playback.track.as_ref() else {
             output.fill(0.0);
             return;
         };
-
         if self.playback.transport != TransportState::Playing {
             output.fill(0.0);
             return;
         }
-
         let channels = self.output_channels;
         let gain = self.playback.gain();
-        let frame_count = track.frame_count();
-
-        for output_frame in output.chunks_mut(channels) {
-            if self.playback.cursor_frame >= frame_count {
-                self.playback.transport = TransportState::Stopped;
-                self.playback.cursor_frame = frame_count;
-                output_frame.fill(0.0);
-                continue;
+        let chunks = track.read();
+        let mut input = chunks.samples_at(self.playback.cursor_frame);
+        // Store only real channels. Mono is duplicated to the front pair,
+        // and unused speakers don't dilute either the waveform or FFT tap.
+        let active = if track.channels == 1 {
+            2.min(channels)
+        } else {
+            track.channels.min(channels)
+        };
+        for frame in output.chunks_exact_mut(channels) {
+            if input.is_empty() {
+                input = chunks.samples_at(self.playback.cursor_frame);
+                if input.is_empty() {
+                    frame.fill(0.0);
+                    continue;
+                }
             }
-
-            let offset = self.playback.cursor_frame * channels;
-            for (channel, sample) in output_frame.iter_mut().enumerate() {
-                *sample = track.samples[offset + channel] * gain;
+            let (source, rest) = input.split_at(track.channels);
+            input = rest;
+            for (channel, sample) in frame[..active].iter_mut().enumerate() {
+                let value = source[channel.min(track.channels - 1)];
+                *sample = if value.is_finite() { value } else { 0.0 };
             }
-
-            self.eq_processor.process_frame(output_frame);
-
-            // Visualization tap: mono mix plus the frame's peak, captured here so
-            // it reflects the EQ/gain but *not* the clamp below — that's what lets
-            // the clip meter see an over-boosted band push past full scale.
-            let mut mono = 0.0_f32;
-            let mut frame_peak = 0.0_f32;
-            for sample in output_frame {
+            frame[active..].fill(0.0);
+            self.eq_processor.process_frame(&mut frame[..active]);
+            let mut mono = 0.0;
+            let mut peak = 0.0_f32;
+            for sample in &mut frame[..active] {
+                *sample *= gain;
+                if !sample.is_finite() {
+                    *sample = 0.0;
+                }
                 mono += *sample;
-                frame_peak = frame_peak.max(sample.abs());
+                peak = peak.max(sample.abs());
                 *sample = sample.clamp(-1.0, 1.0);
             }
-            self.viz.push(mono / channels as f32, frame_peak);
-
+            self.viz.push(mono / active as f32, peak);
             self.playback.cursor_frame += 1;
+        }
+        output.chunks_exact_mut(channels).into_remainder().fill(0.0);
+        // Starvation is temporary. Only the writer can declare EOF.
+        if chunks.complete && self.playback.cursor_frame >= chunks.ready {
+            self.playback.transport = TransportState::Stopped;
         }
     }
 }
@@ -583,13 +636,14 @@ impl AudioEngine {
         self.output_channels
     }
 
-    /// Takes an `Arc` so the caller can keep a handle and analyze the same buffer
-    /// on a background thread — the waveform is computed from the audio the engine
-    /// is already playing rather than from a second copy of the track.
     pub fn load(&self, track: Arc<PlaybackBuffer>) {
+        self.load_track(PlaybackTrack::single(track));
+    }
+
+    pub(crate) fn load_track(&self, track: Arc<PlaybackTrack>) {
         let previous = self.with_shared(|shared| {
             let previous = shared.playback.track.take();
-            shared.playback.load(track);
+            shared.playback.load_track(track);
             previous
         });
         // Releasing a long set can take time. Let the audio callback run
@@ -628,7 +682,10 @@ impl AudioEngine {
     /// Drain the visualization tap into `out` (reused to avoid per-frame
     /// allocations); returns the recent mono window in `out` plus peak/clip.
     pub fn drain_viz(&self, out: &mut Vec<f32>) -> VizLevels {
-        self.with_shared(|shared| shared.viz.drain(out))
+        self.with_shared(|shared| {
+            shared.reset_if_moved();
+            shared.viz.drain(out)
+        })
     }
 
     pub fn eq_settings(&self) -> EqSettings {
@@ -849,6 +906,134 @@ pub fn resample_interleaved(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::queue::TrackWriter;
+
+    fn with_eq() -> EngineShared {
+        let mut engine = EngineShared::new(44_100, 1);
+        let mut eq = EqSettings::default();
+        eq.set_gain(7, 12.0);
+        engine.eq_processor.update_settings(eq);
+        let mut data = vec![0.0; 512];
+        data[511] = 0.75;
+        engine
+            .playback
+            .load(Arc::new(PlaybackBuffer::new(data, 44_100, 1)));
+        engine.playback.play();
+        engine.write_output(&mut [0.0; 512]);
+        engine
+    }
+
+    #[test]
+    fn loads_seeks_and_restarts_clear_eq_and_visualization_history() {
+        for mode in ["load", "seek", "skip", "replay"] {
+            let mut engine = with_eq();
+            match mode {
+                "load" => {
+                    engine
+                        .playback
+                        .load(Arc::new(PlaybackBuffer::new(vec![0.0; 512], 44_100, 1)))
+                }
+                "seek" => engine.playback.seek_seconds(0.001),
+                "skip" => engine.playback.skip_seconds(-1.0),
+                _ => (),
+            }
+            engine.playback.play();
+            let mut out = [1.0; 64];
+            engine.write_output(&mut out);
+            assert_eq!(out, [0.0; 64], "{mode}");
+            let mut viz = vec![];
+            let levels = engine.viz.drain(&mut viz);
+            assert!(viz.iter().all(|s| *s == 0.0));
+            assert_eq!(levels.peak, 0.0);
+        }
+    }
+
+    #[test]
+    fn pause_maintains_filter_history_but_a_muted_tail_is_silent() {
+        for muted in [false, true] {
+            let mut engine = with_eq();
+            engine.playback.load(Arc::new(PlaybackBuffer::new(
+                vec![0.75, 0.0, 0.0],
+                44_100,
+                1,
+            )));
+            engine.playback.play();
+            engine.write_output(&mut [0.0]);
+            engine.playback.pause();
+            let mut out = [0.0];
+            engine.write_output(&mut out);
+            assert_eq!(out, [0.0]);
+            if muted {
+                engine.playback.set_volume(0.0);
+            }
+            engine.playback.play();
+            engine.write_output(&mut out);
+            assert_eq!(out[0] == 0.0, muted);
+        }
+    }
+
+    #[test]
+    fn invalid_samples_do_not_reach_the_device_or_poison_eq() {
+        let mut engine = with_eq();
+        engine.playback.load(Arc::new(PlaybackBuffer::new(
+            vec![f32::NAN, f32::MAX, f32::INFINITY, 0.0, 0.2],
+            44_100,
+            1,
+        )));
+        engine.playback.play();
+        let mut out = [0.0; 5];
+        engine.write_output(&mut out);
+        assert!(out.iter().all(|s| s.is_finite() && s.abs() <= 1.0));
+        assert!(out[4].abs() > 0.0);
+    }
+
+    #[test]
+    fn starvation_waits_for_more_frames_and_only_real_eof_stops() {
+        let writer = TrackWriter::new(10, 1, Some(100));
+        writer.append(vec![0.1, 0.2]);
+        let mut engine = EngineShared::new(10, 1);
+        engine.playback.load_track(Arc::clone(&writer.0));
+        engine.playback.play();
+        assert_eq!(engine.playback.duration(), Duration::from_secs(10));
+        let mut out = [1.0; 4];
+        engine.write_output(&mut out);
+        assert_eq!(out, [0.1, 0.2, 0.0, 0.0]);
+        assert_eq!(engine.playback.transport(), TransportState::Playing);
+        engine.playback.seek_seconds(9.0);
+        assert_eq!(engine.playback.cursor_frame(), 2);
+        writer.append(vec![0.3]);
+        writer.append(vec![0.4, 0.5, 0.6]);
+        drop(writer);
+        engine.write_output(&mut out);
+        assert_eq!(out, [0.3, 0.4, 0.5, 0.6]);
+        assert_eq!(engine.playback.transport(), TransportState::Stopped);
+        assert_eq!(engine.playback.duration(), Duration::from_millis(600));
+        engine.playback.play();
+        engine.write_output(&mut out);
+        assert_eq!(out, [0.1, 0.2, 0.3, 0.4]);
+    }
+
+    #[test]
+    fn extra_speakers_stay_silent_without_attenuating_the_spectrum() {
+        for input in [1, 2] {
+            for output in [2, 6, 8] {
+                let mut engine = EngineShared::new(44_100, output);
+                engine.playback.load(Arc::new(PlaybackBuffer::new(
+                    vec![0.5; input],
+                    44_100,
+                    input,
+                )));
+                engine.playback.play();
+                let mut frame = vec![1.0; output];
+                engine.write_output(&mut frame);
+                assert_eq!(frame[..2], [0.5; 2]);
+                assert!(frame[2..].iter().all(|v| *v == 0.0));
+                let mut viz = vec![];
+                engine.viz.drain(&mut viz);
+                assert_eq!(viz.last(), Some(&0.5));
+            }
+        }
+    }
 
     #[test]
     fn changing_output_rate_preserves_position_and_playing_state() {
@@ -858,7 +1043,11 @@ mod tests {
         playback.set_volume(0.4);
         playback.play();
 
-        playback.replace_buffer(Arc::new(PlaybackBuffer::new(vec![0.0; 96_000], 48_000, 2)));
+        playback.replace_buffer(PlaybackTrack::single(Arc::new(PlaybackBuffer::new(
+            vec![0.0; 96_000],
+            48_000,
+            2,
+        ))));
 
         assert_eq!(playback.cursor_frame(), 12_000);
         assert_eq!(playback.transport(), TransportState::Playing);
@@ -873,7 +1062,11 @@ mod tests {
         playback.pause();
         playback.set_cursor_frame(3);
 
-        playback.replace_buffer(Arc::new(PlaybackBuffer::new(vec![0.0; 4], 48_000, 1)));
+        playback.replace_buffer(PlaybackTrack::single(Arc::new(PlaybackBuffer::new(
+            vec![0.0; 4],
+            48_000,
+            1,
+        ))));
 
         assert_eq!(playback.cursor_frame(), 4);
         assert_eq!(playback.transport(), TransportState::Paused);

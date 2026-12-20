@@ -24,6 +24,9 @@ jobs:
       - name: Cache cargo + target
         uses: Swatinem/rust-cache@v2
 
+      - name: Test tagged source
+        run: cargo test --all --locked
+
       # Single source of truth for packaging: builds --release with +crt-static
       # and stages dist\v<version>\MusicPlayer.exe plus dist\MusicPlayer-v<ver>.zip.
       - name: Package standalone build
@@ -39,6 +42,8 @@ jobs:
 
   macos:
     runs-on: macos-latest
+    outputs:
+      tests: ${{ steps.tests.outcome }}
     steps:
       - uses: actions/checkout@v4
 
@@ -49,6 +54,10 @@ jobs:
 
       - name: Cache cargo + target
         uses: Swatinem/rust-cache@v2
+
+      - name: Test tagged source
+        id: tests
+        run: cargo test --all --locked
 
       # Build both arches, lipo them into one universal binary, and wrap it in a
       # double-clickable .app. Unsigned / un-notarized: a first launch needs a
@@ -117,11 +126,13 @@ jobs:
           if-no-files-found: error
 
   # Single place that creates the Release, so the two build jobs never race to
-  # create it. Runs on tags only; still publishes Windows if the macOS build
-  # failed (download-artifact just grabs whatever artifacts exist).
+  # create it. Both platforms must pass tests on the tag. A later macOS
+  # packaging failure still allows the Windows artifact to be published.
   release:
     needs: [windows, macos]
-    if: always() && startsWith(github.ref, 'refs/tags/') && needs.windows.result == 'success'
+    if: >-
+      !cancelled() && startsWith(github.ref, 'refs/tags/') &&
+      needs.windows.result == 'success' && needs.macos.outputs.tests == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write # needed to create the Release

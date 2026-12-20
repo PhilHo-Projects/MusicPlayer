@@ -5,7 +5,8 @@ on a desktop with a working audio output to also check that the clock advances.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)] [string] $PackagePath,
-    [switch] $VerifyPlayback
+    [switch] $VerifyPlayback,
+    [switch] $VerifyLongSet
 )
 
 $ErrorActionPreference = 'Stop'
@@ -13,7 +14,7 @@ $package = (Resolve-Path -LiteralPath $PackagePath).ProviderPath
 Add-Type -AssemblyName UIAutomationClient
 Add-Type -AssemblyName UIAutomationTypes
 
-function Write-TestMp3([string] $Path, [switch] $OversizedCover) {
+function Write-TestMp3([string] $Path, [switch] $OversizedCover, [int] $FrameCount = 120) {
     $file = [IO.BinaryWriter]::new([IO.File]::Create($Path))
     try {
         if ($OversizedCover) {
@@ -44,7 +45,7 @@ function Write-TestMp3([string] $Path, [switch] $OversizedCover) {
         $frame[0] = 0xff
         $frame[1] = 0xfb
         $frame[2] = 0x90
-        for ($index = 0; $index -lt 120; $index++) {
+        for ($index = 0; $index -lt $FrameCount; $index++) {
             $file.Write($frame)
         }
     } finally {
@@ -58,8 +59,17 @@ function Start-TestPlayer([string] $Track) {
     $start.WorkingDirectory = $scratch
     $start.Environment['LOCALAPPDATA'] = $localAppData
     $start.Environment['MUSICPLAYER_SETTINGS_PATH'] = Join-Path $scratch 'app.ron'
-    $start.ArgumentList.Add($Track)
+    if ($Track) { $start.ArgumentList.Add($Track) }
     [Diagnostics.Process]::Start($start)
+}
+
+function Wait-WindowState([Windows.Automation.WindowPattern] $Window, [Windows.Automation.WindowVisualState] $State) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        if ($Window.Current.WindowVisualState -eq $State) { return }
+        Start-Sleep -Milliseconds 100
+    } while ($timer.Elapsed.TotalSeconds -lt 8)
+    throw "Expected the window to become $State."
 }
 
 function Wait-PlayerText([Diagnostics.Process] $Player, [string] $Name) {
@@ -112,13 +122,50 @@ try {
 
     $primary = Start-TestPlayer $first
     Wait-PlayerText $primary $firstTitle
+    $element = [Windows.Automation.AutomationElement]::FromHandle($primary.MainWindowHandle)
+    $window = $element.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern)
+    $window.SetWindowVisualState([Windows.Automation.WindowVisualState]::Minimized)
+    Wait-WindowState $window Minimized
+    $secondary = Start-TestPlayer
+    if (!$secondary.WaitForExit(8000) -or $secondary.ExitCode -ne 0) { throw 'Second launch without a file did not exit normally.' }
+    Wait-WindowState $window Normal
+    Wait-PlayerText $primary $firstTitle
+    $secondary.Dispose()
+    $secondary = $null
+    if ($VerifyLongSet) {
+        # One hour of silent 44.1 kHz stereo. Open the next track while the
+        # worker is still producing blocks to exercise cancellation and handoff.
+        $long = Join-Path $scratch 'Long smoke track.mp3'
+        Write-TestMp3 $long -FrameCount 137813
+        $primary.Refresh()
+        $startBytes = $primary.PrivateMemorySize64
+        $clock = [Diagnostics.Stopwatch]::StartNew()
+        $secondary = Start-TestPlayer $long
+        if (!$secondary.WaitForExit(8000) -or $secondary.ExitCode -ne 0) { throw 'Long track handoff failed.' }
+        Wait-PlayerText $primary 'Long smoke track'
+        $primary.Refresh()
+        $addedBytes = $primary.PrivateMemorySize64 - $startBytes
+        Write-Host ('One-hour track visible after {0} ms, private memory change {1:N1} MiB.' -f $clock.ElapsedMilliseconds, ($addedBytes / 1MB))
+        Wait-PlayerText $primary '0:01 / 60:00'
+        $secondary.Dispose()
+        $secondary = $null
+    }
     $secondary = Start-TestPlayer $second
     if (!$secondary.WaitForExit(8000)) { throw 'The second launch did not hand off its MP3 and exit.' }
     if ($secondary.ExitCode -ne 0) { throw "The second launch exited with $($secondary.ExitCode)." }
     Wait-PlayerText $primary $secondTitle
-    if ($VerifyPlayback) { Wait-PlayerText $primary '0:03 / 0:03' }
+    if ($VerifyPlayback) {
+        Wait-PlayerText $primary '0:03 / 0:03'
+        $secondary.Dispose()
+        $secondary = $null
+        $secondary = Start-TestPlayer (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '../tests/fixtures/highrate-aac.m4a')).ProviderPath
+        if (!$secondary.WaitForExit(8000) -or $secondary.ExitCode -ne 0) { throw 'AAC handoff failed.' }
+        Wait-PlayerText $primary 'highrate-aac'
+        Wait-PlayerText $primary '0:02 / 0:02'
+        Write-Host 'MP3 and 96 kHz AAC playback passed.'
+    }
     if ($listeners | Where-Object { $_.Pending() }) { throw 'MusicPlayer connected to a legacy port.' }
-    Write-Host 'Packaged MP3 startup and handoff passed.'
+    Write-Host 'Packaged startup, window restoration and file handoff passed.'
 } finally {
     foreach ($player in @($secondary, $primary)) {
         if ($null -eq $player) { continue }

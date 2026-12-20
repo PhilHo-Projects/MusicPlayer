@@ -30,13 +30,19 @@ pub enum Startup {
     Secondary,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum Request {
+    Activate,
+    Open(PathBuf),
+}
+
 pub struct FileRequests {
-    receiver: Receiver<PathBuf>,
+    receiver: Receiver<Request>,
     repaint: Arc<OnceLock<egui::Context>>,
 }
 
 impl FileRequests {
-    pub fn attach(self, ctx: egui::Context) -> Receiver<PathBuf> {
+    pub fn attach(self, ctx: egui::Context) -> Receiver<Request> {
         let _ = self.repaint.set(ctx.clone());
         // A launch can be queued before eframe finishes creating the window.
         ctx.request_repaint();
@@ -209,7 +215,7 @@ fn connect(endpoint_file: &Path, deadline: Instant) -> io::Result<TcpStream> {
 fn receive(
     mut stream: TcpStream,
     endpoint: &Endpoint,
-    sender: &SyncSender<PathBuf>,
+    sender: &SyncSender<Request>,
     repaint: &OnceLock<egui::Context>,
 ) -> io::Result<()> {
     let deadline = Instant::now() + REQUEST_TIMEOUT;
@@ -231,17 +237,20 @@ fn receive(
     if length > MAX_PATH_BYTES {
         return Err(ErrorKind::InvalidData.into());
     }
-    if length != 0 {
+    let request = if length == 0 {
+        Request::Activate
+    } else {
         let mut bytes = vec![0; length];
         read_before(&mut stream, &mut bytes, deadline)?;
         let path = PathBuf::from(String::from_utf8(bytes).map_err(|_| ErrorKind::InvalidData)?);
         if !path.is_absolute() {
             return Err(ErrorKind::InvalidData.into());
         }
-        sender.try_send(path).map_err(io::Error::other)?;
-        if let Some(ctx) = repaint.get() {
-            ctx.request_repaint();
-        }
+        Request::Open(path)
+    };
+    sender.try_send(request).map_err(io::Error::other)?;
+    if let Some(ctx) = repaint.get() {
+        ctx.request_repaint();
     }
     stream.set_write_timeout(Some(time_left(deadline)?))?;
     stream.write_all(&ACK)
@@ -286,7 +295,23 @@ mod tests {
         ));
         assert_eq!(
             primary.receiver.recv_timeout(HANDOFF_TIMEOUT).unwrap(),
-            path
+            Request::Open(path)
+        );
+    }
+
+    #[test]
+    fn second_launch_without_path_activates_the_existing_window() {
+        let directory = tempfile::tempdir().unwrap();
+        let Startup::Primary(Some(primary)) = acquire_in(directory.path(), None) else {
+            panic!("first launch should own the listener");
+        };
+        assert!(matches!(
+            acquire_in(directory.path(), None),
+            Startup::Secondary
+        ));
+        assert_eq!(
+            primary.receiver.recv_timeout(HANDOFF_TIMEOUT).unwrap(),
+            Request::Activate
         );
     }
 
@@ -346,7 +371,7 @@ mod tests {
         ));
         assert_eq!(
             primary.receiver.recv_timeout(HANDOFF_TIMEOUT).unwrap(),
-            path
+            Request::Open(path)
         );
     }
 }

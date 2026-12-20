@@ -135,102 +135,145 @@ pub fn analyze_waveform(
     sample_rate: u32,
     bin_count: usize,
 ) -> WaveformAnalysis {
-    analyze_waveform_cancelable(samples, channels, sample_rate, bin_count, || false)
-        .unwrap_or_default()
+    if samples.is_empty() || channels == 0 || bin_count == 0 {
+        return WaveformAnalysis::default();
+    }
+    let mut analyzer =
+        WaveformAnalyzer::new(channels, sample_rate, samples.len() / channels, bin_count);
+    analyzer.push(samples);
+    analyzer.finish()
 }
 
-pub(crate) fn analyze_waveform_cancelable(
-    samples: &[f32],
+/// The same filter history and bin boundaries are used for whole buffers and
+/// progressive updates. Incomplete bins stay blank until all their frames arrive.
+pub(crate) struct WaveformAnalyzer {
     channels: usize,
-    sample_rate: u32,
-    bin_count: usize,
-    canceled: impl Fn() -> bool,
-) -> Option<WaveformAnalysis> {
-    if samples.is_empty() || channels == 0 || bin_count == 0 {
-        return Some(WaveformAnalysis::default());
-    }
+    expected: usize,
+    requested: usize,
+    cursor: usize,
+    bin: usize,
+    peak: f32,
+    power: [f64; 4],
+    filters: [Option<DirectForm1<f32>>; 3],
+    values: WaveformAnalysis,
+}
 
-    let frame_count = samples.len() / channels;
-    if frame_count == 0 {
-        let zeros = vec![0.0; bin_count];
-        return Some(WaveformAnalysis {
-            peak: zeros.clone(),
-            rms: zeros.clone(),
-            low: zeros.clone(),
-            mid: zeros.clone(),
-            high: zeros,
-        });
-    }
-
-    let fs = sample_rate.max(1) as f32;
-    let mut low = band_filter(Type::LowPass, fs, 250.0);
-    let mut mid = band_filter(Type::BandPass, fs, 900.0);
-    let mut high = band_filter(Type::HighPass, fs, 4000.0);
-
-    let bins = bin_count.min(frame_count);
-    let mut analysis = WaveformAnalysis {
-        peak: Vec::with_capacity(bins),
-        rms: Vec::with_capacity(bins),
-        low: Vec::with_capacity(bins),
-        mid: Vec::with_capacity(bins),
-        high: Vec::with_capacity(bins),
-    };
-    let rms = |power: f64, count: usize| ((power / count as f64).sqrt() as f32).clamp(0.0, 1.0);
-    for bin in 0..bins {
-        if canceled() {
-            return None;
-        }
-        let start = bin * frame_count / bins;
-        let end = (bin + 1) * frame_count / bins;
-        let mut peak = 0.0_f32;
-        let mut power = 0.0_f64;
-        let mut low_power = 0.0_f64;
-        let mut mid_power = 0.0_f64;
-        let mut high_power = 0.0_f64;
-        for frame in samples[start * channels..end * channels].chunks_exact(channels) {
-            let mut mono = 0.0_f32;
-            for &sample in frame {
-                peak = peak.max(sample.abs());
-                power += f64::from(sample * sample);
-                mono += sample;
-            }
-            mono /= channels as f32;
-
-            if let Some(filter) = &mut low {
-                let value = filter.run(mono);
-                low_power += f64::from(value * value);
-            }
-            if let Some(filter) = &mut mid {
-                let value = filter.run(mono);
-                mid_power += f64::from(value * value);
-            }
-            if let Some(filter) = &mut high {
-                let value = filter.run(mono);
-                high_power += f64::from(value * value);
-            }
-        }
-        let frames = end - start;
-        analysis.peak.push(peak.clamp(0.0, 1.0));
-        analysis.rms.push(rms(power, frames * channels));
-        analysis.low.push(rms(low_power, frames));
-        analysis.mid.push(rms(mid_power, frames));
-        analysis.high.push(rms(high_power, frames));
-    }
-
-    if bins < bin_count {
-        // Repeat the nearest frame for sub-bin clips, after filtering each
-        // physical sample only once.
-        for values in [
-            &mut analysis.peak,
-            &mut analysis.rms,
-            &mut analysis.low,
-            &mut analysis.mid,
-            &mut analysis.high,
-        ] {
-            *values = (0..bin_count)
-                .map(|bin| values[bin * bins / bin_count])
-                .collect();
+impl WaveformAnalyzer {
+    pub fn new(channels: usize, sample_rate: u32, expected: usize, requested: usize) -> Self {
+        let fs = sample_rate.max(1) as f32;
+        let bins = requested.min(expected.max(1));
+        Self {
+            channels,
+            expected,
+            requested,
+            cursor: 0,
+            bin: 0,
+            peak: 0.0,
+            power: [0.0; 4],
+            filters: [
+                band_filter(Type::LowPass, fs, 250.0),
+                band_filter(Type::BandPass, fs, 900.0),
+                band_filter(Type::HighPass, fs, 4000.0),
+            ],
+            values: WaveformAnalysis {
+                peak: vec![0.0; bins],
+                rms: vec![0.0; bins],
+                low: vec![0.0; bins],
+                mid: vec![0.0; bins],
+                high: vec![0.0; bins],
+            },
         }
     }
-    Some(analysis)
+
+    pub fn push(&mut self, mut samples: &[f32]) {
+        let bins = self.values.len();
+        while samples.len() >= self.channels && self.cursor < self.expected && self.bin < bins {
+            let boundary = |i: usize| (i as u128 * self.expected as u128 / bins as u128) as usize;
+            let end = boundary(self.bin + 1);
+            let take = (end - self.cursor).min(samples.len() / self.channels);
+            let (part, rest) = samples.split_at(take * self.channels);
+            samples = rest;
+            for frame in part.chunks_exact(self.channels) {
+                let mut mono = 0.0;
+                for &sample in frame {
+                    self.peak = self.peak.max(sample.abs());
+                    self.power[0] += f64::from(sample * sample);
+                    mono += sample;
+                }
+                mono /= self.channels as f32;
+                for (filter, sum) in self.filters.iter_mut().zip(&mut self.power[1..]) {
+                    if let Some(filter) = filter {
+                        let value = filter.run(mono);
+                        *sum += f64::from(value * value);
+                    }
+                }
+            }
+            self.cursor += take;
+            if self.cursor == end {
+                let frames = end - boundary(self.bin);
+                let rms = |power: f64, count: usize| {
+                    ((power / count as f64).sqrt() as f32).clamp(0.0, 1.0)
+                };
+                self.values.peak[self.bin] = self.peak.clamp(0.0, 1.0);
+                self.values.rms[self.bin] = rms(self.power[0], frames * self.channels);
+                self.values.low[self.bin] = rms(self.power[1], frames);
+                self.values.mid[self.bin] = rms(self.power[2], frames);
+                self.values.high[self.bin] = rms(self.power[3], frames);
+                self.bin += 1;
+                self.peak = 0.0;
+                self.power = [0.0; 4];
+            }
+        }
+    }
+
+    pub fn snapshot(&self) -> WaveformAnalysis {
+        self.values.clone()
+    }
+
+    pub fn finish(self) -> WaveformAnalysis {
+        let mut analysis = self.values;
+        let bins = analysis.len();
+        if bins < self.requested {
+            for values in [
+                &mut analysis.peak,
+                &mut analysis.rms,
+                &mut analysis.low,
+                &mut analysis.mid,
+                &mut analysis.high,
+            ] {
+                *values = (0..self.requested)
+                    .map(|bin| values[bin * bins / self.requested])
+                    .collect();
+            }
+        }
+        analysis
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn packet_boundaries_do_not_change_spectral_or_amplitude_bins() {
+        for channels in [1, 2, 6] {
+            for frames in [3, 1000, 44101] {
+                let data: Vec<_> = (0..frames * channels)
+                    .map(|i| (i % 77) as f32 / 77.0 - 0.5)
+                    .collect();
+                let expected = analyze_waveform(&data, channels, 44100, 2000);
+                assert_eq!(expected.peak, build_waveform(&data, channels, 2000));
+                let mut analyzer = WaveformAnalyzer::new(channels, 44100, frames, 2000);
+                for block in data.chunks(127 * channels) {
+                    analyzer.push(block);
+                }
+                let actual = analyzer.finish();
+                assert_eq!(actual.peak, expected.peak);
+                assert_eq!(actual.rms, expected.rms);
+                assert_eq!(actual.low, expected.low);
+                assert_eq!(actual.mid, expected.mid);
+                assert_eq!(actual.high, expected.high);
+            }
+        }
+    }
 }
