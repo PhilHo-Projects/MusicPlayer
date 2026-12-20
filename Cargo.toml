@@ -5,21 +5,25 @@ edition = "2024"
 
 [dependencies]
 biquad = "0.6.0"
-cpal = "0.18.1"
+cpal = "0.18.2"
 eframe = { version = "0.34.3", default-features = false, features = ["accesskit", "default_fonts", "glow", "persistence"] }
+getrandom = "0.4.2"
 image = { version = "0.25.6", default-features = false, features = ["bmp", "gif", "jpeg", "png", "webp"] }
 lofty = "0.24.0"
-realfft = "3.5.0"
+realfft = "3.5.1"
 rfd = "0.17.2"
-rubato = "3.0.0"
+rubato = "5.1.1"
 serde = { version = "1.0", features = ["derive"] }
 # `id3v1`/`id3v2` aren't for metadata (lofty reads that) — they register the tag
 # readers with symphonia's *probe* so it skips a leading ID3 tag instead of
 # scanning into it. Without them, files with embedded art (a JPEG full of 0xFF
 # bytes) make the MP3 demuxer lock onto a false frame sync inside the tag and
 # decode dies with "unsupported audio codec". See decoder.rs.
-symphonia = { version = "0.6.0", default-features = false, features = ["aac", "alac", "flac", "id3v1", "id3v2", "isomp4", "mp3", "pcm", "wav"] }
+symphonia = { version = "0.6.1", default-features = false, features = ["aac", "alac", "flac", "id3v1", "id3v2", "isomp4", "mp3", "pcm", "wav"] }
 thiserror = "2.0.17"
+
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1.11"
 
 [dev-dependencies]
 tempfile = "3.27.0"

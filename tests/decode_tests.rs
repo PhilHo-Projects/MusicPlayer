@@ -1,4 +1,4 @@
-use std::{fs, path::Path};
+use std::{fs, io::Cursor, path::Path};
 
 use music_player::{
     audio::PlaybackBuffer,
@@ -6,6 +6,82 @@ use music_player::{
     metadata::read_track_info,
     waveform::analyze_waveform,
 };
+
+#[test]
+fn high_rate_aac_uses_the_decoded_rate_and_presentation_length() {
+    // FFmpeg AAC-LC, 2 s of digital silence, 96 kHz. The mp4a header says 48 kHz.
+    let track = decode_track_unanalyzed(Path::new("tests/fixtures/highrate-aac.m4a")).unwrap();
+    assert_eq!(track.sample_rate, 96_000);
+    assert_eq!(track.samples.len(), 192_000 * 2);
+    assert_eq!(track.duration, std::time::Duration::from_secs(2));
+}
+
+#[test]
+fn aac_edit_list_trims_priming_and_padding_once() {
+    // Two seconds of silence with a single impulse at 250 ms, encoded as AAC-LC.
+    let track = decode_track_unanalyzed(Path::new("tests/fixtures/transient-aac.m4a")).unwrap();
+    let peak = track
+        .samples
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.abs().total_cmp(&b.1.abs()))
+        .unwrap();
+    assert_eq!(peak.0, 11_025);
+    assert_eq!(track.samples.len(), 88_200);
+}
+
+#[test]
+fn aac_without_a_presentation_edit_keeps_all_decoded_samples() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("unedited.m4a");
+    let mut data = fs::read("tests/fixtures/transient-aac.m4a").unwrap();
+    let edit = data.windows(4).position(|tag| tag == b"edts").unwrap();
+    data[edit..edit + 4].copy_from_slice(b"free");
+    fs::write(&path, data).unwrap();
+    let decoded = decode_track_unanalyzed(&path).unwrap();
+    assert_eq!(decoded.samples.len(), 90_112);
+    assert!(decoded.warning.is_none());
+}
+
+#[test]
+fn truncated_pcm_keeps_valid_samples_with_an_incomplete_warning() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("short.wav");
+    write_ramp_wav(&path, 88_200);
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(44 + 44_100 * 4)
+        .unwrap();
+    let decoded = decode_track_unanalyzed(&path).unwrap();
+    assert_eq!(decoded.samples.len(), 44_100 * 2);
+    assert!(decoded.warning.unwrap().contains("Incomplete"));
+}
+
+#[test]
+fn float_wav_is_sanitized_before_resampling_or_filtering() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("float.wav");
+    write_test_wav(&path);
+    let mut bytes = fs::read(&path).unwrap();
+    bytes[20..22].copy_from_slice(&3u16.to_le_bytes());
+    bytes[28..32].copy_from_slice(&(44_100u32 * 8).to_le_bytes());
+    bytes[32..34].copy_from_slice(&8u16.to_le_bytes());
+    bytes[34..36].copy_from_slice(&32u16.to_le_bytes());
+    for (dst, value) in bytes[44..].as_chunks_mut::<4>().0.iter_mut().zip([
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        0.25,
+    ]) {
+        dst.copy_from_slice(&value.to_le_bytes());
+    }
+    fs::write(&path, bytes).unwrap();
+    let track = decode_track_unanalyzed(&path).unwrap();
+    assert_eq!(track.samples, [0.0, 0.0, 0.0, 0.25]);
+    assert!(track.warning.is_some());
+}
 
 #[test]
 fn wav_decode_returns_samples_properties_and_waveform() {
@@ -130,6 +206,59 @@ fn untagged_metadata_uses_filename_and_audio_properties() {
     assert_eq!(info.channels, Some(2));
     assert!(info.duration.unwrap().as_secs_f32() > 0.0);
     assert!(info.cover_art.is_none());
+}
+
+#[test]
+fn embedded_cover_is_resized_or_skipped_without_losing_audio() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("embedded artwork.mp3");
+
+    write_tagged_mp3(&path, b"APIC", &picture_frame(1600, 800));
+    let cover = read_track_info(&path).unwrap().cover_art.unwrap();
+    assert_eq!((cover.width, cover.height), (1024, 512));
+
+    write_tagged_mp3(&path, b"APIC", &picture_frame(65_535, 4));
+    assert!(read_track_info(&path).unwrap().cover_art.is_none());
+    assert!(!decode_track_unanalyzed(&path).unwrap().samples.is_empty());
+}
+
+#[test]
+fn traktor_detection_requires_the_private_frame_owner() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("traktor.mp3");
+
+    write_tagged_mp3(&path, b"TIT2", b"\0TRAKTOR Bootleg");
+    let info = read_track_info(&path).unwrap();
+    assert_eq!(info.title, "TRAKTOR Bootleg");
+    assert!(!info.traktor_analyzed);
+
+    write_tagged_mp3(&path, b"PRIV", b"another-owner\0TRAKTOR4");
+    assert!(!read_track_info(&path).unwrap().traktor_analyzed);
+
+    write_tagged_mp3(&path, b"PRIV", b"TRAKTOR4\0analysis payload");
+    assert!(read_track_info(&path).unwrap().traktor_analyzed);
+}
+
+fn picture_frame(width: u32, height: u32) -> Vec<u8> {
+    let mut frame = Cursor::new(b"\0image/png\0\x03\0".to_vec());
+    frame.set_position(frame.get_ref().len() as u64);
+    let picture = image::RgbaImage::from_pixel(width, height, image::Rgba([0, 128, 128, 255]));
+    picture
+        .write_to(&mut frame, image::ImageFormat::Png)
+        .unwrap();
+    frame.into_inner()
+}
+
+fn write_tagged_mp3(path: &Path, frame_id: &[u8; 4], payload: &[u8]) {
+    let tag_size = (10 + payload.len()) as u32;
+    let mut bytes = b"ID3\x03\0\0".to_vec();
+    bytes.extend([21, 14, 7, 0].map(|shift| ((tag_size >> shift) & 0x7f) as u8));
+    bytes.extend(frame_id);
+    bytes.extend((payload.len() as u32).to_be_bytes());
+    bytes.extend([0, 0]);
+    bytes.extend(payload);
+    bytes.extend(silent_l3_frame().repeat(30));
+    fs::write(path, bytes).unwrap();
 }
 
 #[test]

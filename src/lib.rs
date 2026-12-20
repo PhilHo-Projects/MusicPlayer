@@ -1,8 +1,12 @@
 pub mod app;
 pub mod audio;
+mod convert;
 pub mod decoder;
 pub mod icon;
+mod loader;
 pub mod metadata;
+mod presentation;
+mod queue;
 pub mod single_instance;
 pub mod spectrum;
 pub mod waveform;

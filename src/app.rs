@@ -1,9 +1,12 @@
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
-    sync::Arc,
-    sync::mpsc::{Receiver, TryRecvError},
-    time::Duration,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, Sender, TryRecvError},
+    },
+    time::{Duration, Instant},
 };
 
 use eframe::egui::{
@@ -13,29 +16,35 @@ use eframe::egui::{
 
 use crate::{
     audio::{
-        AudioEngine, EQ_BANDS_HZ, EqSettings, PlaybackBuffer, PlaybackSnapshot, TransportState,
-        remix_channels, resample_interleaved,
+        AudioEngine, EQ_BANDS_HZ, EqSettings, PlaybackSnapshot, PlaybackState, PlaybackTrack,
+        TransportState,
     },
-    decoder::{DecodedTrack, WAVEFORM_BINS, decode_track_unanalyzed},
-    metadata::{CoverArt, TrackInfo, read_track_info},
+    loader::{LoadOutcome, LoadedTrack, load_track, recovery_buffer},
+    metadata::CoverArt,
+    single_instance::Request,
     spectrum::{SpectrumAnalyzer, SpectrumDisplayMode, SpectrumParams},
-    waveform::{ColorMode, ReductionMode, WaveformAnalysis, WaveformParams, analyze_waveform},
+    waveform::{ColorMode, ReductionMode, WaveformAnalysis, WaveformParams},
 };
+
+const OUTPUT_RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 pub struct MusicPlayerApp {
     audio: Result<AudioEngine, String>,
+    suspended_playback: PlaybackState,
+    retry_audio_at: Instant,
+    pending_recovery: Option<Pending<Result<RecoveredOutput, String>>>,
     track: Option<LoadedTrack>,
     cover_texture: Option<TextureHandle>,
     status: String,
     eq_settings: EqSettings,
     waveform_params: WaveformParams,
-    pending_load: Option<Receiver<LoadOutcome>>,
-    /// In-flight background waveform analysis for the current track.
-    pending_analysis: Option<Receiver<(u64, WaveformAnalysis)>>,
-    analysis_gate: AnalysisGate,
+    waveform_columns: Option<WaveformColumns>,
+    track_worker: Option<Sender<TrackJob>>,
+    pending_load: Option<Pending<LoadOutcome>>,
+    visual_revision: u64,
     /// File-open requests forwarded from secondary launches (double-click in
     /// Explorer). `None` when single-instance IPC isn't wired up.
-    file_rx: Option<Receiver<PathBuf>>,
+    file_rx: Option<Receiver<Request>>,
     /// Live spectrum strip (`None` when no audio device is available).
     spectrum: Option<SpectrumAnalyzer>,
     spectrum_params: SpectrumParams,
@@ -63,9 +72,15 @@ impl AnalysisGate {
     }
 }
 
-struct LoadedTrack {
-    info: TrackInfo,
-    decoded: DecodedTrack,
+struct WaveformColumns {
+    params: WaveformParams,
+    bars: Vec<WaveformColumn>,
+}
+
+struct WaveformColumn {
+    height: f32,
+    played: Color32,
+    unplayed: Color32,
 }
 
 /// Output peak/clip meter state. `level`/`cap` are 0..=1 bar heights; `clip_latch`
@@ -99,7 +114,7 @@ impl ClipMeter {
             self.cap = (self.cap - self.cap_vel * dt).max(self.level);
         }
 
-        if clipped || peak >= 1.0 {
+        if clipped {
             self.clip_latch = 0.9;
         } else {
             self.clip_latch = (self.clip_latch - dt).max(0.0);
@@ -109,20 +124,60 @@ impl ClipMeter {
     fn decay(&mut self, dt: f32) {
         self.update(0.0, false, dt);
     }
+
+    fn is_animating(&self) -> bool {
+        self.level > 0.0 || self.cap > 0.0 || self.clip_latch > 0.0
+    }
 }
 
-/// Result of decoding/resampling a file on a background thread.
-enum LoadOutcome {
-    // Boxed: the payload dwarfs `Failed(String)`, and every `LoadOutcome` (sent
-    // over the load-thread mpsc channel) would otherwise be sized to it.
-    Loaded(Box<LoadedData>),
-    Failed(String),
+struct Pending<T> {
+    result: Receiver<T>,
+    canceled: Arc<AtomicBool>,
 }
 
-struct LoadedData {
-    info: TrackInfo,
-    decoded: DecodedTrack,
-    buffer: Option<PlaybackBuffer>,
+impl<T> Pending<T> {
+    fn channel() -> (Sender<T>, Self) {
+        let (sender, result) = mpsc::channel();
+        (
+            sender,
+            Self {
+                result,
+                canceled: Arc::default(),
+            },
+        )
+    }
+}
+
+impl<T> Drop for Pending<T> {
+    fn drop(&mut self) {
+        self.canceled.store(true, Ordering::Relaxed);
+    }
+}
+
+struct RecoveredOutput {
+    engine: AudioEngine,
+    buffer: Option<Arc<PlaybackTrack>>,
+}
+
+type TrackJob = Box<dyn FnOnce() + Send>;
+
+fn start_track_worker(ctx: Context) -> std::io::Result<Sender<TrackJob>> {
+    let (sender, receiver) = mpsc::channel::<TrackJob>();
+    std::thread::Builder::new()
+        .name("track-loader".into())
+        .spawn(move || {
+            while let Ok(job) = receiver.recv() {
+                let job = receiver.try_iter().last().unwrap_or(job);
+                job();
+                ctx.request_repaint();
+            }
+        })?;
+    Ok(sender)
+}
+
+fn open_audio(ctx: &Context) -> Result<AudioEngine, String> {
+    let wake = ctx.clone();
+    AudioEngine::with_error_wake(move || wake.request_repaint()).map_err(|error| error.to_string())
 }
 
 /// Cosmetic render settings persisted between sessions via eframe's storage
@@ -147,10 +202,10 @@ impl MusicPlayerApp {
     pub fn new(
         cc: &eframe::CreationContext<'_>,
         initial_file: Option<PathBuf>,
-        file_rx: Option<Receiver<PathBuf>>,
+        file_rx: Option<Receiver<Request>>,
     ) -> Self {
         configure_style(&cc.egui_ctx);
-        let audio = AudioEngine::new().map_err(|error| error.to_string());
+        let audio = open_audio(&cc.egui_ctx);
         let eq_settings = audio
             .as_ref()
             .map(|engine| engine.eq_settings())
@@ -163,17 +218,26 @@ impl MusicPlayerApp {
         // Restore the spectrum/waveform render settings from the last session.
         // Missing or unreadable storage (fresh install) falls back to defaults.
         let settings = cc.storage.map(PersistedSettings::load).unwrap_or_default();
+        let status = audio
+            .as_ref()
+            .err()
+            .cloned()
+            .unwrap_or_else(|| "Open or drop one audio file.".to_owned());
 
         let mut app = Self {
             audio,
+            suspended_playback: PlaybackState::default(),
+            retry_audio_at: Instant::now() + OUTPUT_RETRY_INTERVAL,
+            pending_recovery: None,
             track: None,
             cover_texture: None,
-            status: "Open or drop one audio file.".to_owned(),
+            status,
             eq_settings,
             waveform_params: settings.waveform,
+            waveform_columns: None,
+            track_worker: None,
             pending_load: None,
-            pending_analysis: None,
-            analysis_gate: AnalysisGate::default(),
+            visual_revision: 0,
             file_rx,
             spectrum,
             spectrum_params: settings.spectrum,
@@ -182,7 +246,7 @@ impl MusicPlayerApp {
         };
 
         if let Some(path) = initial_file {
-            app.load_path(path);
+            app.load_path(path, &cc.egui_ctx);
         }
 
         app
@@ -190,7 +254,7 @@ impl MusicPlayerApp {
 
     /// Kick off decoding/resampling on a background thread so the UI never
     /// freezes while a file loads. The result is picked up in [`Self::poll_load`].
-    fn load_path(&mut self, path: PathBuf) {
+    fn load_path(&mut self, path: PathBuf, ctx: &Context) {
         let display = path
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
@@ -203,94 +267,215 @@ impl MusicPlayerApp {
             .ok()
             .map(|engine| (engine.output_sample_rate(), engine.output_channels()));
 
-        let (sender, receiver) = std::sync::mpsc::channel();
-        // Drop any in-flight load: replacing the receiver means a stale result
-        // from a previous file simply fails to send and is discarded.
-        self.pending_load = Some(receiver);
-
-        std::thread::spawn(move || {
-            let _ = sender.send(load_track(path, output));
-        });
+        self.pending_load = None;
+        self.pending_recovery = None;
+        let wake = ctx.clone();
+        match self.queue_track_work(ctx, move |canceled, events| {
+            load_track(
+                path,
+                output,
+                || canceled.load(Ordering::Relaxed),
+                |update| {
+                    if events.send(update).is_ok() {
+                        wake.request_repaint();
+                    }
+                },
+            )
+            .unwrap_or_else(|error| LoadOutcome::Failed(error.to_string()))
+        }) {
+            Ok(pending) => self.pending_load = Some(pending),
+            Err(error) => self.status = format!("Could not start file load ({error})"),
+        }
     }
 
-    /// Apply a finished background load, if one is ready.
+    fn queue_track_work<T: Send + 'static>(
+        &mut self,
+        ctx: &Context,
+        work: impl FnOnce(&AtomicBool, &Sender<T>) -> T + Send + 'static,
+    ) -> std::io::Result<Pending<T>> {
+        let (result, pending) = Pending::channel();
+        let canceled = Arc::clone(&pending.canceled);
+        let mut job: TrackJob = Box::new(move || {
+            if !canceled.load(Ordering::Relaxed) {
+                let _ = result.send(work(&canceled, &result));
+            }
+        });
+        if let Some(worker) = &self.track_worker {
+            match worker.send(job) {
+                Ok(()) => return Ok(pending),
+                Err(error) => job = error.0,
+            }
+        }
+        let worker = start_track_worker(ctx.clone())?;
+        worker
+            .send(job)
+            .map_err(|error| std::io::Error::other(error.to_string()))?;
+        self.track_worker = Some(worker);
+        Ok(pending)
+    }
+
+    // Each load owns a private receiver. Dropping it also cancels the
+    // producer, so a superseded worker cannot publish to the new track.
     fn poll_load(&mut self, ctx: &Context) {
-        let outcome = match &self.pending_load {
-            Some(receiver) => match receiver.try_recv() {
-                Ok(outcome) => outcome,
+        while let Some(pending) = &self.pending_load {
+            let event = match pending.result.try_recv() {
+                Ok(event) => event,
                 Err(TryRecvError::Empty) => return,
                 Err(TryRecvError::Disconnected) => {
+                    LoadOutcome::Failed("Could not finish opening the file.".into())
+                }
+            };
+            match event {
+                LoadOutcome::Failed(error) => {
                     self.pending_load = None;
-                    return;
+                    self.status = error;
                 }
-            },
-            None => return,
-        };
-        self.pending_load = None;
-
-        match outcome {
-            LoadOutcome::Failed(error) => {
-                self.status = error;
-            }
-            LoadOutcome::Loaded(data) => {
-                let LoadedData {
-                    info,
-                    decoded,
-                    buffer,
-                } = *data;
-                if let (Ok(engine), Some(buffer)) = (&self.audio, buffer) {
-                    let buffer = Arc::new(buffer);
-                    engine.load(Arc::clone(&buffer));
-                    engine.play();
-
-                    // Analysis no longer gates playback. It reads the very buffer
-                    // the engine is playing, so the track isn't duplicated, and
-                    // the result is stamped with a generation so a load started
-                    // while this one is still running can't be overwritten by it.
-                    // Note this is *post*-resample audio: identical to the decoded
-                    // samples on a rate-matched device (the normal case), and the
-                    // resampled stream otherwise - envelope-equivalent either way.
-                    let generation = self.analysis_gate.begin();
-                    let (sender, receiver) = std::sync::mpsc::channel();
-                    self.pending_analysis = Some(receiver);
-                    std::thread::spawn(move || {
-                        let analysis = analyze_waveform(
-                            &buffer.samples,
-                            buffer.channels,
-                            buffer.sample_rate,
-                            WAVEFORM_BINS,
-                        );
-                        let _ = sender.send((generation, analysis));
-                    });
+                LoadOutcome::Started(track, buffer) => {
+                    if let Ok(engine) = &self.audio {
+                        engine.load_track(buffer);
+                        engine.play();
+                    } else {
+                        self.suspended_playback.load_track(buffer);
+                        self.suspended_playback.play();
+                    }
+                    self.cover_texture = track
+                        .info
+                        .cover_art
+                        .as_ref()
+                        .and_then(|cover| texture_from_cover(ctx, cover));
+                    self.track = Some(*track);
+                    self.waveform_columns = None;
+                    self.status = self.track_status();
                 }
-                self.cover_texture = info
-                    .cover_art
-                    .as_ref()
-                    .and_then(|cover| texture_from_cover(ctx, cover));
-                self.status = format!("Loaded {}", info.title);
-                self.track = Some(LoadedTrack { info, decoded });
+                LoadOutcome::Progress(waveform) => {
+                    if let Some(track) = &mut self.track {
+                        track.waveform = waveform;
+                        self.waveform_columns = None;
+                    }
+                }
+                LoadOutcome::Finished {
+                    duration,
+                    waveform,
+                    warning,
+                } => {
+                    self.pending_load = None;
+                    if let Some(track) = &mut self.track {
+                        track.info.duration = Some(duration);
+                        track.waveform = waveform;
+                        track.warning = warning;
+                        self.waveform_columns = None;
+                        self.status = self.track_status();
+                    }
+                }
             }
         }
     }
 
-    /// Apply a finished background waveform analysis, if one is ready. A result
-    /// from a superseded load is dropped rather than painted onto the track that
-    /// replaced it.
-    fn poll_analysis(&mut self) {
-        let Some(receiver) = &self.pending_analysis else {
+    fn track_status(&self) -> String {
+        if let Err(error) = &self.audio {
+            return error.clone();
+        }
+        match &self.track {
+            Some(track) => track
+                .warning
+                .clone()
+                .unwrap_or_else(|| format!("Loaded {}", track.info.title)),
+            None => "Open or drop one audio file.".to_owned(),
+        }
+    }
+
+    fn poll_audio_error(&mut self) {
+        if let Ok(engine) = &self.audio
+            && let Some(error) = engine.take_output_error()
+        {
+            self.suspended_playback = engine.suspend_playback();
+            let status = format!("Audio output disconnected ({error})");
+            self.status.clone_from(&status);
+            self.audio = Err(status);
+            self.spectrum = None;
+            self.retry_audio_at = Instant::now();
+        }
+    }
+
+    fn poll_audio_recovery(&mut self, ctx: &Context) {
+        if self.audio.is_ok() || self.pending_load.is_some() {
             return;
-        };
-        match receiver.try_recv() {
-            Ok((generation, analysis)) => {
-                self.pending_analysis = None;
-                if self.analysis_gate.accepts(generation)
-                    && let Some(track) = &mut self.track
-                {
-                    track.decoded.waveform = analysis;
+        }
+
+        if let Some(pending) = &self.pending_recovery {
+            let result = match pending.result.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {
+                    Err("Could not restart audio output.".to_owned())
                 }
+            };
+            self.pending_recovery = None;
+            match result {
+                Ok(output) if output.engine.take_output_error().is_none() => {
+                    self.restore_audio(output);
+                    return;
+                }
+                Ok(_) => self.update_audio_error("Audio output disconnected.".to_owned()),
+                Err(error) => self.update_audio_error(error),
             }
-            Err(TryRecvError::Empty) => {}
-            Err(TryRecvError::Disconnected) => self.pending_analysis = None,
+            self.retry_audio_at = Instant::now() + OUTPUT_RETRY_INTERVAL;
+        }
+
+        let delay = self
+            .retry_audio_at
+            .saturating_duration_since(Instant::now());
+        if !delay.is_zero() {
+            ctx.request_repaint_after(delay);
+            return;
+        }
+
+        let wake = ctx.clone();
+        let buffer = self.suspended_playback.track();
+        let source = self.track.as_ref().and_then(|track| track.source.clone());
+        let layout = self.track.as_ref().map(|track| track.format.layout.clone());
+        match self.queue_track_work(ctx, move |canceled, _| {
+            let engine = open_audio(&wake)?;
+            let buffer = match buffer {
+                Some(buffer) => recovery_buffer(
+                    &buffer,
+                    source.as_ref(),
+                    layout.as_ref(),
+                    (engine.output_sample_rate(), engine.output_channels()),
+                    || canceled.load(Ordering::Relaxed),
+                )?,
+                None => None,
+            };
+            Ok(RecoveredOutput { engine, buffer })
+        }) {
+            Ok(pending) => self.pending_recovery = Some(pending),
+            Err(error) => {
+                self.update_audio_error(format!("Could not restart audio output ({error})"));
+                self.retry_audio_at = Instant::now() + OUTPUT_RETRY_INTERVAL;
+                ctx.request_repaint_after(OUTPUT_RETRY_INTERVAL);
+            }
+        }
+    }
+
+    fn update_audio_error(&mut self, error: String) {
+        if self.audio.as_ref().err() == Some(&self.status) {
+            self.status.clone_from(&error);
+        }
+        self.audio = Err(error);
+    }
+
+    fn restore_audio(&mut self, output: RecoveredOutput) {
+        let RecoveredOutput { engine, buffer } = output;
+        if let Some(buffer) = buffer {
+            self.suspended_playback.replace_buffer(buffer);
+        }
+        engine.set_eq_settings(self.eq_settings);
+        engine.restore_playback(std::mem::take(&mut self.suspended_playback));
+        self.spectrum = Some(SpectrumAnalyzer::new(engine.output_sample_rate()));
+        let show_status = self.audio.as_ref().err() == Some(&self.status);
+        self.audio = Ok(engine);
+        if show_status {
+            self.status = self.track_status();
         }
     }
 
@@ -298,61 +483,65 @@ impl MusicPlayerApp {
     /// and pop the window to the front, like a typical media player. Only the most
     /// recent request matters if several arrive in one frame.
     fn poll_file_requests(&mut self, ctx: &Context) {
-        let latest = match &self.file_rx {
-            Some(rx) => {
-                let mut latest = None;
-                while let Ok(path) = rx.try_recv() {
-                    latest = Some(path);
-                }
-                latest
-            }
-            None => None,
-        };
-        if let Some(path) = latest {
-            self.load_path(path);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        let Some(rx) = &self.file_rx else { return };
+        let mut requests = rx.try_iter().peekable();
+        if requests.peek().is_none() {
+            return;
         }
+        let latest = requests
+            .filter_map(|request| match request {
+                Request::Open(path) => Some(path),
+                Request::Activate => None,
+            })
+            .last();
+        if let Some(path) = latest {
+            self.load_path(path, ctx);
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     }
 
-    fn open_file_dialog(&mut self) {
+    fn open_file_dialog(&mut self, ctx: &Context) {
         if let Some(path) = rfd::FileDialog::new()
             .set_title("Open audio file")
             .add_filter("Audio", &["mp3", "wav", "flac", "m4a", "aac"])
             .pick_file()
         {
-            self.load_path(path);
+            self.load_path(path, ctx);
         }
     }
 
     fn snapshot(&self) -> PlaybackSnapshot {
-        self.audio.as_ref().map_or(
-            PlaybackSnapshot {
-                transport: TransportState::Stopped,
-                position_seconds: 0.0,
-                duration: Duration::ZERO,
-                volume: 1.0,
-                has_track: false,
-            },
-            |engine| engine.snapshot(),
+        self.audio.as_ref().map_or_else(
+            |_| self.suspended_playback.snapshot(),
+            AudioEngine::snapshot,
         )
     }
 
     fn handle_dropped_files(&mut self, ctx: &Context) {
         let dropped = ctx.input(|input| input.raw.dropped_files.clone());
         if let Some(file) = dropped.into_iter().find_map(|file| file.path) {
-            self.load_path(file);
+            self.load_path(file, ctx);
         }
     }
 }
 
 impl eframe::App for MusicPlayerApp {
+    fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        self.poll_audio_error();
+        // eframe runs logic even for a minimized window when IPC requests a repaint.
+        self.poll_file_requests(ctx);
+        self.handle_dropped_files(ctx);
+        self.poll_load(ctx);
+        self.poll_audio_recovery(ctx);
+        if self.pending_load.is_some() || self.pending_recovery.is_some() {
+            // Check for a disconnected worker even if it could not request a repaint.
+            ctx.request_repaint_after(Duration::from_millis(250));
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.handle_dropped_files(&ctx);
-        self.poll_file_requests(&ctx);
-        self.poll_load(&ctx);
-        self.poll_analysis();
         let dt = ctx.input(|input| input.stable_dt).clamp(0.0, 0.1);
         self.update_visualizers(dt);
 
@@ -363,7 +552,7 @@ impl eframe::App for MusicPlayerApp {
                 ui.horizontal_centered(|ui| {
                     ui.label(RichText::new("MusicPlayer").strong().color(Color32::WHITE));
                     if ui.button("Open").clicked() {
-                        self.open_file_dialog();
+                        self.open_file_dialog(&ctx);
                     }
                     ui.add_space(8.0);
                     ui.label(RichText::new(&self.status).color(Color32::from_gray(170)));
@@ -411,7 +600,15 @@ impl eframe::App for MusicPlayerApp {
             .frame(egui::Frame::NONE.fill(Color32::from_rgb(28, 28, 28)))
             .show_inside(ui, |ui| self.show_album_area(ui));
 
-        ctx.request_repaint_after(Duration::from_millis(33));
+        if (self.audio.is_ok() && self.snapshot().transport == TransportState::Playing)
+            || self.clip_meter.is_animating()
+            || self
+                .spectrum
+                .as_ref()
+                .is_some_and(SpectrumAnalyzer::is_animating)
+        {
+            ctx.request_repaint_after(Duration::from_millis(33));
+        }
     }
 
     /// Persist the cosmetic render settings. eframe calls this on shutdown and
@@ -491,7 +688,11 @@ impl MusicPlayerApp {
         if let Some(key) = &track.info.key {
             metadata_row(ui, "Key", key);
         }
-        metadata_row(ui, "Duration", &format_duration(track.decoded.duration));
+        metadata_row(
+            ui,
+            "Duration",
+            &format_duration(track.info.duration.unwrap_or_default()),
+        );
         if let Some(bitrate) = track.info.bitrate {
             metadata_row(ui, "Bitrate", &format!("{bitrate} kbps"));
         }
@@ -500,8 +701,8 @@ impl MusicPlayerApp {
                 ui,
                 "Output",
                 &output_path_summary(
-                    track.decoded.sample_rate,
-                    track.decoded.channels,
+                    track.format.sample_rate,
+                    track.format.layout.count(),
                     engine.output_sample_rate(),
                     engine.output_channels(),
                 ),
@@ -519,7 +720,7 @@ impl MusicPlayerApp {
         let width = ui.available_width();
         let (rect, response) =
             ui.allocate_exact_size(Vec2::new(width, waveform_height), Sense::click_and_drag());
-        self.paint_waveform(ui, rect, snapshot.position_seconds, snapshot.duration);
+        self.paint_waveform(ui, rect, &snapshot);
 
         if (response.clicked() || response.dragged())
             && snapshot.duration > Duration::ZERO
@@ -528,6 +729,9 @@ impl MusicPlayerApp {
             let fraction = ((position.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
             if let Ok(engine) = &self.audio {
                 engine.seek_seconds(snapshot.duration.as_secs_f32() * fraction);
+            } else {
+                self.suspended_playback
+                    .seek_seconds(snapshot.duration.as_secs_f32() * fraction);
             }
         }
 
@@ -540,7 +744,7 @@ impl MusicPlayerApp {
             .filter(|track| track.info.traktor_analyzed)
             .and_then(|track| track.info.bpm.as_deref())
             .and_then(parse_bpm);
-        let controls_enabled = snapshot.has_track && self.audio.is_ok();
+        let controls_enabled = snapshot.has_track;
 
         // Horizontally center the control cluster. egui can't shrink-wrap a
         // `horizontal` row, so we measure its width one frame and use it to pad the
@@ -556,10 +760,12 @@ impl MusicPlayerApp {
                         self.jump_buttons(ui, bars_mode, true);
 
                         let playing = snapshot.transport == TransportState::Playing;
-                        if play_pause_button(ui, playing).clicked()
-                            && let Ok(engine) = &self.audio
-                        {
-                            engine.toggle_playback();
+                        if play_pause_button(ui, playing).clicked() {
+                            if let Ok(engine) = &self.audio {
+                                engine.toggle_playback();
+                            } else {
+                                self.suspended_playback.toggle_playback();
+                            }
                         }
 
                         self.jump_buttons(ui, bars_mode, false);
@@ -571,9 +777,12 @@ impl MusicPlayerApp {
                     if ui
                         .add(egui::Slider::new(&mut volume, 0.0..=1.0).show_value(false))
                         .changed()
-                        && let Ok(engine) = &self.audio
                     {
-                        engine.set_volume(volume);
+                        if let Ok(engine) = &self.audio {
+                            engine.set_volume(volume);
+                        } else {
+                            self.suspended_playback.set_volume(volume);
+                        }
                     }
 
                     ui.add_space(14.0);
@@ -599,9 +808,15 @@ impl MusicPlayerApp {
         });
     }
 
-    /// Render either the rewind set (`leading`) or the fast-forward set. With a
-    /// tempo it's `±4/8/16/32` bars; without, a single `±10s` button.
-    fn jump_buttons(&self, ui: &mut egui::Ui, bars_mode: Option<f32>, leading: bool) {
+    fn skip_seconds(&mut self, delta: f32) {
+        if let Ok(engine) = &self.audio {
+            engine.skip_seconds(delta);
+        } else {
+            self.suspended_playback.skip_seconds(delta);
+        }
+    }
+
+    fn jump_buttons(&mut self, ui: &mut egui::Ui, bars_mode: Option<f32>, leading: bool) {
         match bars_mode {
             Some(bpm) => {
                 let bars_set: [i32; 4] = if leading {
@@ -620,9 +835,8 @@ impl MusicPlayerApp {
                         .add_sized([38.0, 28.0], Button::new(label))
                         .on_hover_text(format!("{} bars (~{:.1}s)", bars.abs(), seconds.abs()))
                         .clicked()
-                        && let Ok(engine) = &self.audio
                     {
-                        engine.skip_seconds(seconds);
+                        self.skip_seconds(seconds);
                     }
                 }
             }
@@ -632,16 +846,14 @@ impl MusicPlayerApp {
                 } else {
                     ("+10", 10.0)
                 };
-                if ui.add_sized([42.0, 28.0], Button::new(label)).clicked()
-                    && let Ok(engine) = &self.audio
-                {
-                    engine.skip_seconds(delta);
+                if ui.add_sized([42.0, 28.0], Button::new(label)).clicked() {
+                    self.skip_seconds(delta);
                 }
             }
         }
     }
 
-    fn paint_waveform(&self, ui: &egui::Ui, rect: Rect, position_seconds: f32, duration: Duration) {
+    fn paint_waveform(&mut self, ui: &egui::Ui, rect: Rect, snapshot: &PlaybackSnapshot) {
         let painter = ui.painter();
         painter.rect_filled(rect, 0.0, Color32::from_rgb(19, 19, 19));
 
@@ -656,14 +868,40 @@ impl MusicPlayerApp {
             return;
         };
 
-        let analysis = &track.decoded.waveform;
-        if analysis.is_empty() {
-            // The track is already playing at this point - the waveform is still
-            // being analyzed on a background thread.
+        // A shaded tail marks exactly where seeking currently stops.
+        let ready_x = rect.left() + rect.width() * snapshot.ready_fraction;
+        if snapshot.ready_fraction < 1.0 {
+            let tail = Rect::from_min_max(Pos2::new(ready_x, rect.top()), rect.right_bottom());
+            painter.rect_filled(tail, 0.0, Color32::from_rgb(28, 32, 35));
+            painter.vline(
+                ready_x,
+                rect.y_range(),
+                Stroke::new(1.0_f32, Color32::from_rgb(96, 158, 184)),
+            );
+            if tail.width() >= 104.0 {
+                painter.text(
+                    tail.center(),
+                    egui::Align2::CENTER_CENTER,
+                    format!(
+                        "Loaded {}%",
+                        (snapshot.ready_fraction * 100.0).floor() as u32
+                    ),
+                    egui::TextStyle::Monospace.resolve(ui.style()),
+                    Color32::from_rgb(170, 210, 225),
+                );
+            }
+        }
+        let analysis = &track.waveform;
+        if analysis.is_empty() && snapshot.ready_fraction >= 1.0 {
+            let status = if self.pending_load.is_some() {
+                "Analyzing waveform\u{2026}"
+            } else {
+                "Waveform unavailable"
+            };
             painter.text(
                 rect.center(),
                 egui::Align2::CENTER_CENTER,
-                "Analyzing waveform\u{2026}",
+                status,
                 egui::TextStyle::Button.resolve(ui.style()),
                 Color32::from_gray(120),
             );
@@ -671,15 +909,22 @@ impl MusicPlayerApp {
         }
 
         let params = self.waveform_params;
-        let amplitude = analysis.amplitude(params.mode);
-        let bin_count = amplitude.len();
+        let bin_count = analysis.len();
 
-        let progress = if duration > Duration::ZERO {
-            (position_seconds / duration.as_secs_f32()).clamp(0.0, 1.0)
+        let progress = if snapshot.duration > Duration::ZERO {
+            (snapshot.position_seconds / snapshot.duration.as_secs_f32()).clamp(0.0, 1.0)
         } else {
             0.0
         };
         let played_x = rect.left() + rect.width() * progress;
+        if analysis.is_empty() {
+            painter.vline(
+                played_x,
+                rect.y_range(),
+                Stroke::new(1.0_f32, Color32::from_rgb(170, 210, 225)),
+            );
+            return;
+        }
         let center_y = rect.center().y;
         let half_height = rect.height() * 0.46;
         let baseline_y = center_y + half_height;
@@ -694,55 +939,29 @@ impl MusicPlayerApp {
             .max(1);
         let spectral = params.color_mode == ColorMode::Spectral && track.info.traktor_analyzed;
 
-        let mut column_amp = vec![0.0_f32; columns];
-        let mut column_rgb = vec![(0.0_f32, 0.0_f32, 0.0_f32); columns];
-        for column in 0..columns {
-            let start = column * bin_count / columns;
-            let end = ((column + 1) * bin_count / columns)
-                .max(start + 1)
-                .min(bin_count);
-            column_amp[column] = match params.mode {
-                ReductionMode::Peak => amplitude[start..end].iter().copied().fold(0.0, f32::max),
-                ReductionMode::Rms => {
-                    let energy: f32 = amplitude[start..end]
-                        .iter()
-                        .map(|value| value * value)
-                        .sum();
-                    (energy / (end - start) as f32).sqrt()
-                }
-            };
-            if spectral {
-                let mut low = 0.0_f32;
-                let mut mid = 0.0_f32;
-                let mut high = 0.0_f32;
-                for index in start..end {
-                    low = low.max(analysis.low[index]);
-                    mid = mid.max(analysis.mid[index]);
-                    high = high.max(analysis.high[index]);
-                }
-                column_rgb[column] = (low, mid, high);
-            }
+        if self
+            .waveform_columns
+            .as_ref()
+            .is_some_and(|cache| cache.params != params || cache.bars.len() != columns)
+        {
+            self.waveform_columns = None;
         }
-        if params.smoothing > 0 {
-            column_amp = smooth(&column_amp, params.smoothing);
-        }
+        let cache = self
+            .waveform_columns
+            .get_or_insert_with(|| WaveformColumns::new(analysis, params, columns, spectral));
 
         let slot = width / columns as f32;
         let bar_width = (slot - 1.0).clamp(1.0, slot.max(1.0));
-        for column in 0..columns {
-            let shaped = column_amp[column].clamp(0.0, 1.0).powf(params.gamma);
-            let height = (shaped * half_height * params.height_scale)
-                .clamp(0.0, half_height)
-                .max(0.5);
+        for (column, bar) in cache.bars.iter().enumerate() {
+            let height = (bar.height * half_height).max(0.5);
             let x = rect.left() + (column as f32 + 0.5) * slot;
-            let played = x <= played_x;
-            let color = if spectral {
-                let (low, mid, high) = column_rgb[column];
-                spectral_color(low, mid, high, played)
-            } else if played {
-                Color32::from_rgb(96, 158, 184)
+            if x > ready_x {
+                break;
+            }
+            let color = if x <= played_x {
+                bar.played
             } else {
-                Color32::from_rgb(72, 78, 84)
+                bar.unplayed
             };
 
             let (top, bottom) = if params.mirror {
@@ -766,13 +985,18 @@ impl MusicPlayerApp {
     }
 
     /// Feed the audio tap into the spectrum + clip meter, or ease them down when
-    /// nothing is playing. Both are no-ops without an audio engine.
+    /// nothing is playing.
     fn update_visualizers(&mut self, dt: f32) {
-        let playing = matches!(self.snapshot().transport, TransportState::Playing);
-        let Ok(engine) = &self.audio else {
-            return;
-        };
-        if playing {
+        let snapshot = self.snapshot();
+        if self.visual_revision != snapshot.revision {
+            self.visual_revision = snapshot.revision;
+            self.clip_meter = ClipMeter::default();
+            if let Some(spectrum) = &mut self.spectrum {
+                spectrum.reset();
+            }
+        }
+        let playing = matches!(snapshot.transport, TransportState::Playing);
+        if playing && let Ok(engine) = &self.audio {
             let levels = engine.drain_viz(&mut self.viz_samples);
             let params = self.spectrum_params;
             if let Some(spectrum) = &mut self.spectrum {
@@ -1179,66 +1403,60 @@ impl MusicPlayerApp {
     }
 }
 
-/// Runs on a worker thread: decode, read tags, and resample into a buffer
-/// matching the audio device. `output` is the device's `(sample_rate, channels)`,
-/// or `None` when no audio engine is available (metadata/waveform only).
-fn load_track(path: PathBuf, output: Option<(u32, usize)>) -> LoadOutcome {
-    let mut decoded = match decode_track_unanalyzed(&path) {
-        Ok(decoded) => decoded,
-        Err(error) => return LoadOutcome::Failed(error.to_string()),
-    };
-
-    let mut info = read_track_info(&path).unwrap_or_else(|_| TrackInfo::fallback(path.clone()));
-    info.duration = Some(decoded.duration);
-    info.sample_rate = Some(decoded.sample_rate);
-    info.channels = Some(decoded.channels as u16);
-
-    // The raw samples feed the playback buffer and nothing else — the waveform
-    // analysis is already baked. Move them out so the `DecodedTrack` we retain
-    // for the rest of the session isn't holding a second full copy of the track
-    // (>2 GB on a two-hour set).
-    let samples = std::mem::take(&mut decoded.samples);
-
-    let buffer = match output {
-        Some((sample_rate, channels)) => {
-            match prepare_playback_buffer(
-                samples,
-                decoded.channels,
-                decoded.sample_rate,
-                sample_rate,
-                channels,
-            ) {
-                Ok(buffer) => Some(buffer),
-                Err(error) => return LoadOutcome::Failed(error.to_string()),
-            }
+impl WaveformColumns {
+    fn new(
+        analysis: &WaveformAnalysis,
+        params: WaveformParams,
+        columns: usize,
+        spectral: bool,
+    ) -> Self {
+        let amplitude = analysis.amplitude(params.mode);
+        let mut amplitudes = Vec::with_capacity(columns);
+        let mut bars = Vec::with_capacity(columns);
+        for column in 0..columns {
+            let start = column * amplitude.len() / columns;
+            let end = (column + 1) * amplitude.len() / columns;
+            let values = &amplitude[start..end];
+            let level = match params.mode {
+                ReductionMode::Peak => values.iter().copied().fold(0.0, f32::max),
+                ReductionMode::Rms => {
+                    let power: f32 = values.iter().map(|value| value * value).sum();
+                    (power / values.len() as f32).sqrt()
+                }
+            };
+            let (played, unplayed) = if spectral {
+                let low = analysis.low[start..end].iter().copied().fold(0.0, f32::max);
+                let mid = analysis.mid[start..end].iter().copied().fold(0.0, f32::max);
+                let high = analysis.high[start..end]
+                    .iter()
+                    .copied()
+                    .fold(0.0, f32::max);
+                (
+                    spectral_color(low, mid, high, true),
+                    spectral_color(low, mid, high, false),
+                )
+            } else {
+                (
+                    Color32::from_rgb(96, 158, 184),
+                    Color32::from_rgb(72, 78, 84),
+                )
+            };
+            amplitudes.push(level);
+            bars.push(WaveformColumn {
+                height: 0.0,
+                played,
+                unplayed,
+            });
         }
-        None => None,
-    };
-
-    LoadOutcome::Loaded(Box::new(LoadedData {
-        info,
-        decoded,
-        buffer,
-    }))
-}
-
-/// Consumes the decoded samples: when the device already matches the file's rate
-/// and layout both steps hand the same allocation through, so a matching device
-/// costs no extra copy of the track at all.
-fn prepare_playback_buffer(
-    samples: Vec<f32>,
-    channels: usize,
-    sample_rate: u32,
-    output_sample_rate: u32,
-    output_channels: usize,
-) -> Result<PlaybackBuffer, crate::audio::AudioProcessError> {
-    let resampled = resample_interleaved(samples, channels, sample_rate, output_sample_rate)?;
-    let remixed = remix_channels(resampled, channels, output_channels);
-    Ok(PlaybackBuffer::new(
-        remixed,
-        output_sample_rate,
-        output_channels,
-    ))
+        if params.smoothing > 0 {
+            amplitudes = smooth(&amplitudes, params.smoothing);
+        }
+        for (bar, amplitude) in bars.iter_mut().zip(amplitudes) {
+            bar.height = (amplitude.clamp(0.0, 1.0).powf(params.gamma) * params.height_scale)
+                .clamp(0.0, 1.0);
+        }
+        Self { params, bars }
+    }
 }
 
 fn configure_style(ctx: &Context) {
@@ -1253,7 +1471,12 @@ fn configure_style(ctx: &Context) {
 }
 
 fn texture_from_cover(ctx: &Context, cover: &CoverArt) -> Option<TextureHandle> {
-    if cover.rgba.is_empty() || cover.width == 0 || cover.height == 0 {
+    let max_side = ctx.input(|input| input.max_texture_side);
+    if cover.rgba.is_empty()
+        || cover.width == 0
+        || cover.height == 0
+        || cover.width.max(cover.height) as usize > max_side
+    {
         return None;
     }
 
@@ -1360,7 +1583,7 @@ fn smooth(values: &[f32], radius: usize) -> Vec<f32> {
     (0..len)
         .map(|index| {
             let start = index.saturating_sub(radius);
-            let end = (index + radius + 1).min(len);
+            let end = index.saturating_add(radius).saturating_add(1).min(len);
             let sum: f32 = values[start..end].iter().sum();
             sum / (end - start) as f32
         })
@@ -1473,5 +1696,99 @@ fn path_from_os(value: OsString) -> Option<PathBuf> {
         None
     } else {
         Some(PathBuf::from(value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use crate::audio::PlaybackBuffer;
+
+    fn loaded_buffer(path: PathBuf, output: Option<(u32, usize)>) -> Arc<PlaybackTrack> {
+        let mut buffer = None;
+        let result = load_track(
+            path,
+            output,
+            || false,
+            |event| {
+                if let LoadOutcome::Started(_, track) = event {
+                    buffer = Some(track);
+                }
+            },
+        )
+        .unwrap();
+        assert!(matches!(result, LoadOutcome::Finished { .. }));
+        buffer.unwrap()
+    }
+
+    #[test]
+    fn reconnect_to_matching_output_reuses_the_playback_buffer() {
+        let buffer =
+            PlaybackTrack::single(Arc::new(PlaybackBuffer::new(vec![0.5, 0.25], 44_100, 2)));
+        assert!(
+            recovery_buffer(&buffer, None, None, (44_100, 2), || false)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn clip_latch_requires_an_actual_overshoot() {
+        for peak in [0.999, 1.0, 1.001] {
+            let mut meter = ClipMeter::default();
+            meter.update(peak, peak > 1.0, 0.01);
+            assert_eq!(meter.clip_latch > 0.0, peak > 1.0);
+        }
+    }
+
+    #[test]
+    fn load_without_an_output_device_keeps_samples_for_the_waveform() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("device unavailable.wav");
+        std::fs::write(
+            &path,
+            b"RIFF\x28\0\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0\x44\xac\0\0\x88\x58\x01\0\x02\0\x10\0data\x04\0\0\0\0\x20\0\x40",
+        )
+        .unwrap();
+        let buffer = loaded_buffer(path, None);
+        assert_eq!(buffer.read().samples_at(0), [0.25, 0.5]);
+    }
+
+    #[test]
+    fn opening_a_surround_wav_preserves_center_audio_on_stereo_output() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("surround.wav");
+        let mut wave = b"RIFF".to_vec();
+        wave.extend(72_u32.to_le_bytes());
+        wave.extend(b"WAVEfmt ");
+        wave.extend(40_u32.to_le_bytes());
+        wave.extend(0xfffe_u16.to_le_bytes()); // WAVE_FORMAT_EXTENSIBLE
+        wave.extend(6_u16.to_le_bytes());
+        wave.extend(44_100_u32.to_le_bytes());
+        wave.extend(529_200_u32.to_le_bytes());
+        wave.extend(12_u16.to_le_bytes());
+        wave.extend(16_u16.to_le_bytes());
+        wave.extend(22_u16.to_le_bytes());
+        wave.extend(16_u16.to_le_bytes());
+        wave.extend(0x3f_u32.to_le_bytes()); // FL, FR, FC, LFE, rear left and right
+        wave.extend([
+            1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71,
+        ]);
+        wave.extend(b"data");
+        wave.extend(12_u32.to_le_bytes());
+        wave.extend(
+            [0_i16, 0, 16_384, 0, 0, 0]
+                .into_iter()
+                .flat_map(i16::to_le_bytes),
+        );
+        std::fs::write(&path, wave).unwrap();
+
+        let buffer = loaded_buffer(path, Some((44_100, 2)));
+        let [left, right] = *buffer.read().samples_at(0) else {
+            panic!("expected one stereo frame");
+        };
+        assert!(left > 0.1, "center channel was lost");
+        assert_eq!(left, right);
     }
 }

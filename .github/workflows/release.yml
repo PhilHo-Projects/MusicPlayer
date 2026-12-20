@@ -24,6 +24,9 @@ jobs:
       - name: Cache cargo + target
         uses: Swatinem/rust-cache@v2
 
+      - name: Test tagged source
+        run: cargo test --all --locked
+
       # Single source of truth for packaging: builds --release with +crt-static
       # and stages dist\v<version>\MusicPlayer.exe plus dist\MusicPlayer-v<ver>.zip.
       - name: Package standalone build
@@ -39,6 +42,8 @@ jobs:
 
   macos:
     runs-on: macos-latest
+    outputs:
+      tests: ${{ steps.tests.outcome }}
     steps:
       - uses: actions/checkout@v4
 
@@ -50,6 +55,10 @@ jobs:
       - name: Cache cargo + target
         uses: Swatinem/rust-cache@v2
 
+      - name: Test tagged source
+        id: tests
+        run: cargo test --all --locked
+
       # Build both arches, lipo them into one universal binary, and wrap it in a
       # double-clickable .app. Unsigned / un-notarized: a first launch needs a
       # right-click -> Open (or `xattr -dr com.apple.quarantine MusicPlayer.app`).
@@ -59,10 +68,14 @@ jobs:
           set -euo pipefail
           export MACOSX_DEPLOYMENT_TARGET=11.0
           VERSION=$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"(.*)".*/\1/')
+          if [[ "${GITHUB_REF_TYPE:-}" == tag && "${GITHUB_REF_NAME:-}" != "v$VERSION" ]]; then
+            echo "Release tag ${GITHUB_REF_NAME} does not match Cargo version v$VERSION" >&2
+            exit 1
+          fi
           echo "Building MusicPlayer $VERSION (universal)"
 
-          cargo build --release --target aarch64-apple-darwin
-          cargo build --release --target x86_64-apple-darwin
+          cargo build --release --locked --target aarch64-apple-darwin
+          cargo build --release --locked --target x86_64-apple-darwin
 
           APP="MusicPlayer.app"
           mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -113,11 +126,13 @@ jobs:
           if-no-files-found: error
 
   # Single place that creates the Release, so the two build jobs never race to
-  # create it. Runs on tags only; still publishes Windows if the macOS build
-  # failed (download-artifact just grabs whatever artifacts exist).
+  # create it. Both platforms must pass tests on the tag. A later macOS
+  # packaging failure still allows the Windows artifact to be published.
   release:
     needs: [windows, macos]
-    if: always() && startsWith(github.ref, 'refs/tags/') && needs.windows.result == 'success'
+    if: >-
+      !cancelled() && startsWith(github.ref, 'refs/tags/') &&
+      needs.windows.result == 'success' && needs.macos.outputs.tests == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write # needed to create the Release
